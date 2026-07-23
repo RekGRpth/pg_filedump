@@ -3,7 +3,7 @@
  *				   formatting heap (data), index and control files.
  *
  * Copyright (c) 2002-2010 Red Hat, Inc.
- * Copyright (c) 2011-2025, PostgreSQL Global Development Group
+ * Copyright (c) 2011-2026, PostgreSQL Global Development Group
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -169,7 +169,7 @@ DisplayOptions(unsigned int validOptions)
 		printf
 			("\nVersion %s (for %s)"
 			 "\nCopyright (c) 2002-2010 Red Hat, Inc."
-			 "\nCopyright (c) 2011-2025, PostgreSQL Global Development Group\n",
+			 "\nCopyright (c) 2011-2026, PostgreSQL Global Development Group\n",
 			 FD_VERSION, FD_PG_VERSION);
 
 	printf
@@ -961,12 +961,29 @@ FormatHeader(char *buffer, Page page, BlockNumber blkno, bool isToast)
 
 			if (!isToast || verbose)
 			{
-				printf("%s BTree Meta Data:  Magic (0x%08x)   Version (%u)\n",
-						indent, btpMeta->btm_magic, btpMeta->btm_version);
+				printf("%s BTree Meta Data:  Magic (0x%08x) (%s)   Version (%u) (%s)\n",
+						indent, btpMeta->btm_magic, btpMeta->btm_magic == BTREE_MAGIC ? "CORRECT" : "INCORRECT",
+						btpMeta->btm_version, btpMeta->btm_version <= BTREE_VERSION ? "CORRECT" : "INCORRECT");
 				printf("%s                   Root:     Block (%u)  Level (%u)\n",
 						indent, btpMeta->btm_root, btpMeta->btm_level);
-				printf("%s                   FastRoot: Block (%u)  Level (%u)\n\n",
+				printf("%s                   FastRoot: Block (%u)  Level (%u)\n",
 					indent, btpMeta->btm_fastroot, btpMeta->btm_fastlevel);
+#if PG_VERSION_NUM >= 140000
+				printf("%s                   Last cleanup num delpages: (%u)\n",
+					indent, btpMeta->btm_last_cleanup_num_delpages);
+#elif PG_VERSION_NUM >= 110000
+				printf("%s                   Oldest btpo_xact: (%d)\n",
+					indent, btpMeta->btm_oldest_btpo_xact);
+#endif
+#if PG_VERSION_NUM >= 110000
+				printf("%s                   Last cleanup num heap tuples: (%lf)\n",
+					indent, (double) btpMeta->btm_last_cleanup_num_heap_tuples);
+#endif
+#if PG_VERSION_NUM >= 130000
+				printf("%s                   Allequalimage: (%d)\n",
+					indent, btpMeta->btm_allequalimage);
+#endif
+				printf("\n");
 			}
 			headerBytes += sizeof(BTMetaPageData);
 		}
@@ -975,8 +992,8 @@ FormatHeader(char *buffer, Page page, BlockNumber blkno, bool isToast)
 			GinMetaPageData *gpMeta = GinPageGetMeta(buffer);
 			if (!isToast || verbose)
 			{
-				printf("%s GIN Meta Data:           Version (%u)\n",
-					indent, gpMeta->ginVersion);
+				printf("%s GIN Meta Data:           Version (%u) (%s)\n",
+					indent, gpMeta->ginVersion, gpMeta->ginVersion <= GIN_CURRENT_VERSION ? "CORRECT" : "INCORRECT");
 				printf("%s Pending list:            Head:    (%u)  Tail:    (%u)  Tail Free Size:    (%u)\n",
 						indent, gpMeta->head, gpMeta->tail, gpMeta->tailFreeSize);
 				printf("%s                          Num of Pending Pages:    (%u)  Num of Pending Heap Tuples:    (%" PRIu64 ")\n",
@@ -1232,9 +1249,9 @@ FormatGinBlock(char *buffer,
 			GinPostingList *seg = GinDataLeafPageGetPostingList(page);
 			int				plist_idx = 1;
 			Size			len = GinDataLeafPageGetPostingListSize(page);
-			Pointer			endptr = ((Pointer) seg) + len;
+			char		   *endptr = ((char *) seg) + len;
 			ItemPointer		cur;
-			while ((Pointer) seg < endptr)
+			while ((char *) seg < endptr)
 			{
 				int				item_idx = 1;
 				uint64			val;
@@ -1621,13 +1638,19 @@ FormatItem(char *buffer, unsigned int numBytes, unsigned int startIndex,
 			IndexTuple	itup = (IndexTuple) (&(buffer[startIndex]));
 
 			printf("  Block Id: %u  linp Index: %u  Size: %d\n"
-				   "  Has Nulls: %u  Has Varwidths: %u\n\n",
+				   "  Has Nulls: %u  Has Varwidths: %u",
 				   ((uint32) ((itup->t_tid.ip_blkid.bi_hi << 16) |
 							  (uint16) itup->t_tid.ip_blkid.bi_lo)),
 				   itup->t_tid.ip_posid,
 				   (int) IndexTupleSize(itup),
 				   IndexTupleHasNulls(itup) ? 1 : 0,
 				   IndexTupleHasVarwidths(itup) ? 1 : 0);
+
+#if PG_VERSION_NUM >= 130000
+			if (BTreeTupleIsPosting(itup))
+				printf("  Posting Length: %u", BTreeTupleGetNPosting(itup));
+#endif
+			printf("\n\n");
 
 			if (numBytes != IndexTupleSize(itup))
 			{
@@ -1763,7 +1786,11 @@ FormatItem(char *buffer, unsigned int numBytes, unsigned int startIndex,
 			unsigned int infoMask2;
 			int			localNatts;
 			unsigned int localHoff;
-			bits8	   *localBits;
+#if PG_VERSION_NUM >= 190000
+		uint8	   *localBits;
+#else
+		bits8	   *localBits;
+#endif
 			unsigned int localBitOffset;
 
 			HeapTupleHeader htup = (HeapTupleHeader) (&buffer[startIndex]);
@@ -2008,10 +2035,20 @@ FormatSpecial(char *buffer)
 				if (strlen(flagString))
 					flagString[strlen(flagString) - 1] = '\0';
 				printf(" GIST Index Section:\n"
+#if PG_VERSION_NUM >= 140000
+					   "  NSN: %X/%X\n"
+#else
 					   "  NSN: 0x%08x/0x%08x\n"
+#endif
 					   "  RightLink: %d\n"
 					   "  Flags: 0x%08x (%s)\n\n",
+#if PG_VERSION_NUM >= 190000
+					   LSN_FORMAT_ARGS(PageXLogRecPtrGet(&gistSection->nsn)),
+#elif PG_VERSION_NUM >= 140000
+					   LSN_FORMAT_ARGS(PageXLogRecPtrGet(gistSection->nsn)),
+#else
 					   gistSection->nsn.xlogid, gistSection->nsn.xrecoff,
+#endif
 					   gistSection->rightlink,
 					   gistSection->flags, flagString);
 			}
@@ -2239,7 +2276,7 @@ FormatControl(char *buffer)
 			   "             |-      Next XID: %u/%u\n"
 			   "             |-      Next OID: %u\n"
 			   "             |-    Next Multi: %u\n"
-			   "             |- Next MultiOff: %u\n"
+			   "             |- Next MultiOff: " UINT64_FORMAT "\n"
 			   "             |-          Time: %s"
 			   "       Minimum Recovery Point: Log File (%u) Offset (0x%08x)\n"
 			   "       Maximum Data Alignment: %u\n"
@@ -2276,7 +2313,7 @@ FormatControl(char *buffer)
 			   XidFromFullTransactionId(checkPoint->nextXid),
 #endif
 			   checkPoint->nextOid,
-			   checkPoint->nextMulti, checkPoint->nextMultiOffset,
+			   checkPoint->nextMulti, (uint64) checkPoint->nextMultiOffset,
 			   ctime(&cp_time),
 			   (uint32) (controlData->minRecoveryPoint >> 32), (uint32) controlData->minRecoveryPoint,
 			   controlData->maxAlign,
